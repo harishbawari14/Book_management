@@ -5,9 +5,31 @@ import psycopg2
 from psycopg2 import OperationalError, IntegrityError, DataError, DatabaseError
 from psycopg2.extras import RealDictCursor
 from datetime import datetime
+import os
+
+# Try to import JWT and dotenv, handle gracefully if not available
+try:
+    from flask_jwt_extended import JWTManager, jwt_required
+    from dotenv import load_dotenv
+    JWT_AVAILABLE = True
+    load_dotenv()
+except ImportError:
+    JWT_AVAILABLE = False
+    print("Warning: JWT dependencies not available. Authentication features disabled.")
+    # Create a dummy decorator for when JWT is not available
+    def jwt_required():
+        def decorator(f):
+            return f
+        return decorator
 
 app = Flask(__name__)
 CORS(app)
+
+# JWT Configuration (only if available)
+if JWT_AVAILABLE:
+    app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY', 'your-super-secret-jwt-key-change-this-in-production')
+    app.config['JWT_ACCESS_TOKEN_EXPIRES'] = int(os.getenv('JWT_ACCESS_TOKEN_EXPIRES', 86400))  # 24 hours
+    jwt = JWTManager(app)
 
 # --- Swagger Configuration ---
 swagger_template = {
@@ -24,6 +46,15 @@ swagger_template = {
     "basePath": "/",
 }
 swagger = Swagger(app, template=swagger_template)
+
+# Register authentication blueprint (only if JWT is available)
+if JWT_AVAILABLE:
+    try:
+        from auth import auth_bp
+        app.register_blueprint(auth_bp)
+        print("✓ Authentication routes registered")
+    except ImportError as e:
+        print(f"Warning: Could not register auth routes: {e}")
 
 # --- Database configuration ---
 # db_config = {
@@ -63,6 +94,29 @@ def internal_error(e):
 @app.errorhandler(Exception)
 def generic_error(e):
     return jsonify({"error": "Unexpected Error", "details": str(e)}), 500
+
+# --- JWT Error Handlers (only if JWT is available) ---
+if JWT_AVAILABLE:
+    @jwt.expired_token_loader
+    def expired_token_callback(jwt_header, jwt_payload):
+        return jsonify({
+            "error": "Token expired",
+            "code": "TOKEN_EXPIRED"
+        }), 401
+
+    @jwt.invalid_token_loader
+    def invalid_token_callback(error):
+        return jsonify({
+            "error": "Invalid token",
+            "code": "TOKEN_INVALID"
+        }), 401
+
+    @jwt.unauthorized_loader
+    def missing_token_callback(error):
+        return jsonify({
+            "error": "Authorization token required",
+            "code": "TOKEN_MISSING"
+        }), 401
 
 # --- Validation Helper ---
 def validate_book_data(data):
@@ -129,6 +183,7 @@ def get_books():
         if 'connection' in locals(): connection.close()
 
 @app.route('/create', methods=['POST'])
+@jwt_required()
 def create_books():
     """
     Create a new book
@@ -195,6 +250,7 @@ def create_books():
         if 'connection' in locals(): connection.close()
 
 @app.route('/update/<int:id>', methods=['PUT'])
+@jwt_required()
 def update_book(id):
     """
     Update a book by ID
@@ -262,6 +318,7 @@ def update_book(id):
         if 'connection' in locals(): connection.close()
 
 @app.route('/delete/<int:id>', methods=['DELETE'])
+@jwt_required()
 def delete_book(id):
     """
     Delete a book by ID
@@ -297,6 +354,71 @@ def delete_book(id):
     finally:
         if 'cursor' in locals(): cursor.close()
         if 'connection' in locals(): connection.close()
+
+#changes----------------------------------------------------- 
+@app.route('/search', methods=['GET'])
+def search_books():
+    """
+    Search books by id, name, publisher, or cost
+    ---
+    tags:
+      - Books
+    parameters:
+      - name: keyword
+        in: query
+        type: string
+        required: false
+        description: Keyword to search in id, name, publisher, or cost
+    responses:
+      200:
+        description: Matching books found
+      400:
+        description: Invalid search query
+      503:
+        description: Database unavailable
+    """
+    try:
+        keyword = request.args.get('keyword', '').strip()  # get ?keyword= from URL
+        connection = get_db_connection()
+        cursor = connection.cursor(cursor_factory=RealDictCursor)
+
+        if not keyword:
+            cursor.execute("SELECT * FROM book ORDER BY id")
+        else:
+            # For numeric search (id, cost), check if keyword is a number
+            try:
+                num = float(keyword)
+                search_query = """
+                    SELECT * FROM book
+                    WHERE id = %s OR cost = %s
+                       OR name ILIKE %s OR publisher ILIKE %s
+                    ORDER BY id
+                """
+                like_pattern = f"%{keyword}%"
+                cursor.execute(search_query, (num, num, like_pattern, like_pattern))
+            except ValueError:
+                # keyword is not a number, search only text fields
+                search_query = """
+                    SELECT * FROM book
+                    WHERE name ILIKE %s OR publisher ILIKE %s
+                    ORDER BY id
+                """
+                like_pattern = f"%{keyword}%"
+                cursor.execute(search_query, (like_pattern, like_pattern))
+
+        results = cursor.fetchall()
+        return jsonify(results), 200
+
+    except OperationalError:
+        return jsonify({"error": "Database unavailable"}), 503
+    except Exception as e:
+        return jsonify({"error": "Internal Server Error", "details": str(e)}), 500
+    finally:
+        if 'cursor' in locals(): cursor.close()
+        if 'connection' in locals(): connection.close()
+
+
+    # --------------------------------------------------------------------
 
 @app.route('/health', methods=['GET'])
 def health_check():
